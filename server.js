@@ -81,7 +81,8 @@ function isAdmin(req) {
 }
 
 
-function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||''};}
+function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:u.boundDeviceId?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null};}
+function deviceCheck(u,deviceId,deviceName){const id=String(deviceId||'').trim().slice(0,80);if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};if(u.boundDeviceId&&u.boundDeviceId!==id)return{ok:false,message:'الحساب مرتبط بجهاز تاني'};if(!u.boundDeviceId){u.boundDeviceId=id;u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
 function killSessions(name){for(const t of Object.keys(db.sessions)) if(db.sessions[t].username===name) delete db.sessions[t];}
 function isAdminApi(req){
   const h=req.headers['authorization']||'';
@@ -100,6 +101,7 @@ function authUser(req){
   if(!sess) return null;
   const u=db.users[sess.username];
   if(!u || !userStatus(u).ok) return null;
+  if(u.boundDeviceId && sess.deviceId!==u.boundDeviceId) return null;
   return u;
 }
 function userStatus(u) {
@@ -178,8 +180,10 @@ const server = http.createServer(async (req, res) => {
         return json(res, 401, { ok: false, message: 'اسم المستخدم أو كلمة السر غلط' });
       const st = userStatus(u);
       if (!st.ok) return json(res, 403, st);
+      const dc = deviceCheck(u, b.deviceId, b.device);
+      if (!dc.ok) return json(res, 403, dc);
       const token = crypto.randomBytes(24).toString('hex');
-      db.sessions[token] = { username: u.username, created: Date.now() };
+      db.sessions[token] = { username: u.username, created: Date.now(), deviceId: dc.id };
       u.lastLogin = Date.now(); u.device = String(b.device || '').slice(0, 120);
       save();
       return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u)));
@@ -190,9 +194,13 @@ const server = http.createServer(async (req, res) => {
       const s = db.sessions[String(b.token || '')];
       if (!s || s.username !== String(b.username || '').trim())
         return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
-      const st = userStatus(db.users[s.username]);
+      const u = db.users[s.username];
+      const st = userStatus(u);
       if (!st.ok) return json(res, 403, st);
-      return json(res, 200, Object.assign({ ok: true, expires: db.users[s.username].expires || null }, appInfo(db.users[s.username])));
+      const dc = deviceCheck(u, b.deviceId, b.device);
+      if (!dc.ok) return json(res, 403, dc);
+      s.deviceId = dc.id; save();
+      return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u)));
     }
 
 
@@ -331,7 +339,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 404, { ok: false, message: 'not found' });
       }
-      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password))?$/);
+      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password|unbind-device))?$/);
       if (m) {
         const name = decodeURIComponent(m[1]);
         const action = m[3] || '';
@@ -347,6 +355,14 @@ const server = http.createServer(async (req, res) => {
           save();
           return json(res, 200, { ok: true, user: publicUser(db.users[name]),
             message: (db.users[name].enabled ? 'تم تفعيل ' : 'تم إيقاف ') + name });
+        }
+        if (req.method === 'POST' && action === 'unbind-device') {
+          delete db.users[name].boundDeviceId;
+          delete db.users[name].boundDeviceName;
+          delete db.users[name].boundDeviceAt;
+          killSessions(name); save();
+          return json(res, 200, { ok: true, user: publicUser(db.users[name]),
+            message: 'تم فك ربط جهاز ' + name + '، أول جهاز يدخل بعد كده هيرتبط بيه الحساب' });
         }
         if (req.method === 'POST' && action === 'password') {
           if (!b.password) return json(res, 400, { ok: false, message: 'اكتب كلمة سر جديدة' });
