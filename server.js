@@ -13,6 +13,17 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 let db = { users: {}, sessions: {} };
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
 db.users = db.users || {}; db.sessions = db.sessions || {};
+db.settings = db.settings || {};
+db.settings.maintenance = db.settings.maintenance || { on: false, message: 'التطبيق في وضع الصيانة، جرّب بعد شوية.' };
+db.settings.update = db.settings.update || { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+function appInfo(u) {
+  const seen = (u && u.filesSeenAt) || 0;
+  return {
+    maintenance: db.settings.maintenance,
+    update: db.settings.update,
+    newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0
+  };
+}
 function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); } catch (e) { console.error('save', e); } }
 
 function hashPass(pass, salt) {
@@ -171,7 +182,7 @@ const server = http.createServer(async (req, res) => {
       db.sessions[token] = { username: u.username, created: Date.now() };
       u.lastLogin = Date.now(); u.device = String(b.device || '').slice(0, 120);
       save();
-      return json(res, 200, { ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' });
+      return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u)));
     }
     if (url.pathname === '/api/check' && req.method === 'POST') {
       if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير' });
@@ -181,7 +192,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
       const st = userStatus(db.users[s.username]);
       if (!st.ok) return json(res, 403, st);
-      return json(res, 200, { ok: true, expires: db.users[s.username].expires || null });
+      return json(res, 200, Object.assign({ ok: true, expires: db.users[s.username].expires || null }, appInfo(db.users[s.username])));
     }
 
 
@@ -200,6 +211,27 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, name: f.name, size: f.size, dataBase64: f.dataBase64 });
     }
 
+    if (url.pathname === '/api/files/seen' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      u.filesSeenAt = Date.now(); save();
+      return json(res, 200, { ok: true, newFiles: 0 });
+    }
+    if (url.pathname === '/api/files/deletions' && req.method === 'GET') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      return json(res, 200, { ok: true, deletions: u.tombstones || [] });
+    }
+    if (url.pathname === '/api/files/deletions/ack' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      const b = await readBody(req);
+      const ids = Array.isArray(b.ids) ? b.ids.map(String) : [];
+      u.tombstones = (u.tombstones || []).filter(t => !ids.includes(t.fileId));
+      save();
+      return json(res, 200, { ok: true, remaining: u.tombstones.length });
+    }
+
     // ---- admin API (for in-app إدارة الحسابات) ----
     if (url.pathname.startsWith('/api/admin/')) {
       if (url.pathname === '/api/admin/login' && req.method === 'POST') {
@@ -215,6 +247,29 @@ const server = http.createServer(async (req, res) => {
       if (!isAdminApi(req)) return json(res, 401, { ok: false, message: 'جلسة الإدارة انتهت، ادخل تاني' });
       if (url.pathname === '/api/admin/users' && req.method === 'GET') {
         return json(res, 200, { ok: true, users: Object.values(db.users).map(publicUser) });
+      }
+      if (url.pathname === '/api/admin/settings' && req.method === 'GET') {
+        return json(res, 200, { ok: true, settings: db.settings });
+      }
+      if (url.pathname === '/api/admin/settings' && req.method === 'POST') {
+        const b = await readBody(req);
+        if (b.maintenance) {
+          db.settings.maintenance = {
+            on: !!b.maintenance.on,
+            message: String(b.maintenance.message || '').slice(0, 300) ||
+              'التطبيق في وضع الصيانة، جرّب بعد شوية.'
+          };
+        }
+        if (b.update) {
+          db.settings.update = {
+            latestVersionCode: parseInt(b.update.latestVersionCode, 10) || 0,
+            apkUrl: String(b.update.apkUrl || '').trim().slice(0, 500),
+            message: String(b.update.message || '').slice(0, 300),
+            force: !!b.update.force
+          };
+        }
+        save();
+        return json(res, 200, { ok: true, settings: db.settings, message: 'تم حفظ الإعدادات' });
       }
       if (url.pathname === '/api/admin/users' && req.method === 'POST') {
         const b = await readBody(req);
@@ -250,11 +305,29 @@ const server = http.createServer(async (req, res) => {
           u.files.push(f); save();
           return json(res, 200, { ok: true, file: fileMeta(f), message: 'تم رفع ' + filename + ' لحساب ' + name });
         }
+        if (req.method === 'DELETE' && !fm[2]) {
+          const fromUser = url.searchParams.get('fromUser') === '1';
+          const gone = u.files; const n = gone.length;
+          if (fromUser && n) {
+            u.tombstones = u.tombstones || [];
+            for (const f of gone) u.tombstones.push({ fileId: f.id, filename: f.name, at: Date.now() });
+          }
+          u.files = []; save();
+          return json(res, 200, { ok: true, deleted: n, fromUser,
+            message: 'تم حذف كل ملفات ' + name + ' (' + n + ')' + (fromUser ? ' وهيتمسحوا من عند المستخدم كمان' : ' من السحابة بس') });
+        }
         if (req.method === 'DELETE' && fm[2]) {
           const i = u.files.findIndex(x => x.id === fm[2]);
           if (i < 0) return json(res, 404, { ok: false, message: 'الملف مش موجود' });
-          const gone = u.files.splice(i, 1)[0]; save();
-          return json(res, 200, { ok: true, message: 'تم حذف ' + gone.name });
+          const fromUser = url.searchParams.get('fromUser') === '1';
+          const gone = u.files.splice(i, 1)[0];
+          if (fromUser) {
+            u.tombstones = u.tombstones || [];
+            u.tombstones.push({ fileId: gone.id, filename: gone.name, at: Date.now() });
+          }
+          save();
+          return json(res, 200, { ok: true, fromUser,
+            message: 'تم حذف ' + gone.name + (fromUser ? ' وهيتمسح من عند المستخدم كمان' : ' من السحابة بس') });
         }
         return json(res, 404, { ok: false, message: 'not found' });
       }
