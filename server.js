@@ -41,7 +41,7 @@ function rateLimited(ip) {
 function readBody(req) {
   return new Promise(resolve => {
     let b = '';
-    req.on('data', c => { b += c; if (b.length > 100000) req.destroy(); });
+    req.on('data', c => { b += c; if (b.length > 9000000) req.destroy(); });
     req.on('end', () => {
       const ct = req.headers['content-type'] || '';
       try {
@@ -79,6 +79,18 @@ function isAdminApi(req){
   return !!t && adminSessions.has(String(t));
 }
 
+const MAX_FILE = 5 * 1024 * 1024;
+function fileMeta(f){return {id:f.id,name:f.name,size:f.size,uploaded:f.uploaded};}
+function authUser(req){
+  const h=req.headers['authorization']||'';
+  const m=h.match(/^Bearer\s+(.+)$/i);
+  const t=(m&&m[1])||req.headers['x-user-token']||'';
+  const sess=db.sessions[String(t)];
+  if(!sess) return null;
+  const u=db.users[sess.username];
+  if(!u || !userStatus(u).ok) return null;
+  return u;
+}
 function userStatus(u) {
   if (!u) return { ok: false, message: 'الحساب مش موجود' };
   if (!u.enabled) return { ok: false, message: 'حسابك موقوف. كلم المسؤول.' };
@@ -173,6 +185,21 @@ const server = http.createServer(async (req, res) => {
     }
 
 
+    // ---- user cloud files ----
+    if (url.pathname === '/api/files' && req.method === 'GET') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      return json(res, 200, { ok: true, files: (u.files || []).map(fileMeta) });
+    }
+    const dl = url.pathname.match(/^\/api\/files\/([a-f0-9]+)\/download$/);
+    if (dl && req.method === 'GET') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      const f = (u.files || []).find(x => x.id === dl[1]);
+      if (!f) return json(res, 404, { ok: false, message: 'الملف مش موجود في حسابك' });
+      return json(res, 200, { ok: true, name: f.name, size: f.size, dataBase64: f.dataBase64 });
+    }
+
     // ---- admin API (for in-app إدارة الحسابات) ----
     if (url.pathname.startsWith('/api/admin/')) {
       if (url.pathname === '/api/admin/login' && req.method === 'POST') {
@@ -197,9 +224,39 @@ const server = http.createServer(async (req, res) => {
         const days = parseInt(b.days, 10);
         db.users[name] = { username: name, passHash: hashPass(b.password), enabled: true,
           expires: days > 0 ? Date.now() + days * 86400000 : null,
-          created: Date.now(), lastLogin: null, device: '' };
+          created: Date.now(), lastLogin: null, device: '', files: [] };
         save();
         return json(res, 200, { ok: true, user: publicUser(db.users[name]), message: 'تمت إضافة حساب ' + name });
+      }
+      const fm = url.pathname.match(/^\/api\/admin\/users\/([^/]+)\/files(?:\/([a-f0-9]+))?$/);
+      if (fm) {
+        const name = decodeURIComponent(fm[1]);
+        const u = db.users[name];
+        if (!u) return json(res, 404, { ok: false, message: 'الحساب مش موجود' });
+        u.files = u.files || [];
+        if (req.method === 'GET' && !fm[2])
+          return json(res, 200, { ok: true, files: u.files.map(fileMeta) });
+        if (req.method === 'POST' && !fm[2]) {
+          const b = await readBody(req);
+          const filename = String(b.filename || '').split(/[\\/]/).pop().trim().slice(0, 200);
+          const data = String(b.dataBase64 || '');
+          if (!filename || !data) return json(res, 400, { ok: false, message: 'اختار ملف الأول' });
+          let buf;
+          try { buf = Buffer.from(data, 'base64'); } catch (e) { buf = Buffer.alloc(0); }
+          if (!buf.length) return json(res, 400, { ok: false, message: 'الملف فاضي أو تالف' });
+          if (buf.length > MAX_FILE) return json(res, 413, { ok: false, message: 'الملف أكبر من 5 ميجا' });
+          const f = { id: crypto.randomBytes(12).toString('hex'), name: filename,
+            size: buf.length, uploaded: Date.now(), dataBase64: buf.toString('base64') };
+          u.files.push(f); save();
+          return json(res, 200, { ok: true, file: fileMeta(f), message: 'تم رفع ' + filename + ' لحساب ' + name });
+        }
+        if (req.method === 'DELETE' && fm[2]) {
+          const i = u.files.findIndex(x => x.id === fm[2]);
+          if (i < 0) return json(res, 404, { ok: false, message: 'الملف مش موجود' });
+          const gone = u.files.splice(i, 1)[0]; save();
+          return json(res, 200, { ok: true, message: 'تم حذف ' + gone.name });
+        }
+        return json(res, 404, { ok: false, message: 'not found' });
       }
       const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password))?$/);
       if (m) {
@@ -255,7 +312,7 @@ const server = http.createServer(async (req, res) => {
         db.users[name] = {
           username: name, passHash: hashPass(b.password), enabled: true,
           expires: days > 0 ? Date.now() + days * 86400000 : null,
-          created: Date.now(), lastLogin: null, device: ''
+          created: Date.now(), lastLogin: null, device: '', files: []
         };
         save();
         return redirect(res, '/?msg=' + encodeURIComponent('تمت إضافة حساب ' + name));
