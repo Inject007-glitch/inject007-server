@@ -302,9 +302,19 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/check' && req.method === 'POST') {
       if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير' });
       const b = await readBody(req);
-      const s = db.sessions[String(b.token || '')];
-      if (!s || s.username !== String(b.username || '').trim())
+      let s = db.sessions[String(b.token || '')];
+      const uname = String(b.username || '').trim();
+      if (!s || s.username !== uname) {
+        // v30: session never disconnects while account is bound to this device.
+        const bu = db.users[uname];
+        if (bu && bu.boundDeviceId && String(b.deviceId || '') === bu.boundDeviceId && userStatus(bu).ok) {
+          const nt = crypto.randomBytes(24).toString('hex');
+          db.sessions[nt] = { username: uname, created: Date.now(), deviceId: bu.boundDeviceId };
+          await save();
+          return json(res, 200, Object.assign({ ok: true, token: nt, restored: true, expires: bu.expires || null }, appInfo(bu, b.versionCode)));
+        }
         return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      }
       const u = db.users[s.username];
       const st = userStatus(u);
       if (!st.ok) return json(res, 403, st);
