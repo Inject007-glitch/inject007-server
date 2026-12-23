@@ -27,12 +27,21 @@ function normalizeDb() {
   db.rooms = db.rooms || {};
 }
 normalizeDb();
+function userControl(u) {
+  const c = (u && u.control) || {};
+  return {
+    maxCopies: Math.max(0, parseInt(c.maxCopies, 10) || 0),
+    lockedCopies: Array.isArray(c.lockedCopies) ? c.lockedCopies : [],
+    message: c.message && c.message.text ? c.message : { id: 0, text: '' }
+  };
+}
 function appInfo(u) {
   const seen = (u && u.filesSeenAt) || 0;
   return {
     maintenance: db.settings.maintenance,
     update: db.settings.update,
-    newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0
+    newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0,
+    control: userControl(u)
   };
 }
 // Whole-state persistence: Upstash Redis REST when configured (survives
@@ -136,7 +145,7 @@ function isAdmin(req) {
 }
 
 
-function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:u.boundDeviceId?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null};}
+function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:u.boundDeviceId?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null,control:userControl(u),syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
 function deviceCheck(u,deviceId,deviceName){const id=String(deviceId||'').trim().slice(0,80);if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};if(u.boundDeviceId&&u.boundDeviceId!==id)return{ok:false,message:'الحساب مرتبط بجهاز تاني'};if(!u.boundDeviceId){u.boundDeviceId=id;u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
 function killSessions(name){for(const t of Object.keys(db.sessions)) if(db.sessions[t].username===name) delete db.sessions[t];}
 function isAdminApi(req){
@@ -320,6 +329,44 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, remaining: u.tombstones.length });
     }
 
+
+    // ---- cloud sync of copy names/order + container settings (v23) ----
+    // Names/order/settings only — never app data or login sessions.
+    if (url.pathname === '/api/sync' && req.method === 'GET') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      if (!u.sync) return json(res, 404, { ok: false, message: 'مفيش إعدادات محفوظة في السحابة لسه' });
+      return json(res, 200, { ok: true, sync: u.sync });
+    }
+    if (url.pathname === '/api/sync' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      const b = await readBody(req);
+      const names = {};
+      if (b.cloneNames && typeof b.cloneNames === 'object') {
+        for (const [k, v] of Object.entries(b.cloneNames).slice(0, 500)) {
+          if (typeof v === 'string') names[String(k).slice(0, 200)] = v.slice(0, 120);
+        }
+      }
+      const order = (Array.isArray(b.copyOrder) ? b.copyOrder : []).slice(0, 500).map(x => ({
+        packageName: String((x && x.packageName) || '').slice(0, 200),
+        userId: parseInt(x && x.userId, 10) || 0,
+        name: String((x && x.name) || '').slice(0, 120)
+      })).filter(x => x.packageName);
+      const st = (b.settings && typeof b.settings === 'object') ? b.settings : {};
+      u.sync = {
+        cloneNames: names,
+        copyOrder: order,
+        settings: {
+          focusOn: !!st.focusOn,
+          focusKey: String(st.focusKey || '').slice(0, 220),
+          focusSilence: st.focusSilence !== false
+        },
+        updatedAt: Date.now()
+      };
+      await save();
+      return json(res, 200, { ok: true, sync: u.sync, message: 'اترفعت إعداداتك للسحابة' });
+    }
 
     // ---- voice rooms API ----
     if (url.pathname === '/api/voice/register' && req.method === 'POST') {
@@ -510,7 +557,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 404, { ok: false, message: 'not found' });
       }
-      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password|unbind-device))?$/);
+      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password|unbind-device|control))?$/);
       if (m) {
         const name = decodeURIComponent(m[1]);
         const action = m[3] || '';
@@ -534,6 +581,30 @@ const server = http.createServer(async (req, res) => {
           killSessions(name); await save();
           return json(res, 200, { ok: true, user: publicUser(db.users[name]),
             message: 'تم فك ربط جهاز ' + name + '، أول جهاز يدخل بعد كده هيرتبط بيه الحساب' });
+        }
+        if (req.method === 'POST' && action === 'control') {
+          const target = db.users[name];
+          const prev = userControl(target);
+          const locked = (Array.isArray(b.lockedCopies) ? b.lockedCopies : []).slice(0, 200).map(x => {
+            const item = {
+              packageName: String((x && x.packageName) || '').trim().slice(0, 200),
+              name: String((x && x.name) || '').trim().slice(0, 120)
+            };
+            const uid = parseInt(x && x.userId, 10);
+            if (Number.isFinite(uid) && uid >= 0) item.userId = uid;
+            return item;
+          }).filter(x => x.packageName || x.name);
+          const text = String(b.message == null ? '' : b.message).trim().slice(0, 500);
+          target.control = {
+            maxCopies: Math.max(0, Math.min(1000, parseInt(b.maxCopies, 10) || 0)),
+            lockedCopies: locked,
+            message: text
+              ? { id: (prev.message.text === text && prev.message.id) ? prev.message.id : Date.now(), text }
+              : { id: 0, text: '' }
+          };
+          await save();
+          return json(res, 200, { ok: true, user: publicUser(target),
+            message: 'تم حفظ تحكم نسخ ' + name });
         }
         if (req.method === 'POST' && action === 'password') {
           if (!b.password) return json(res, 400, { ok: false, message: 'اكتب كلمة سر جديدة' });
