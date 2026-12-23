@@ -36,8 +36,16 @@ function userControl(u) {
     message: c.message && c.message.text ? c.message : { id: 0, text: '' }
   };
 }
-function updateMeta(u) {
+function updateMeta(u, currentVersionCode) {
   const a = db.appUpdate;
+  const current = parseInt(currentVersionCode, 10) || 0;
+  if (a && u && (a.target === 'all' || a.target === u.username) &&
+      ((current > 0 && current >= (a.versionCode || 0)) || u.updateDoneId === a.id)) {
+    // Already installed: suppress forever for this user; clear targeted update.
+    u.updateDoneId = a.id;
+    if (a.target === u.username) db.appUpdate = null;
+    return { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+  }
   if (a && a.dataBase64 && u && (a.target === 'all' || a.target === u.username)) {
     return { id: a.id, target: a.target, latestVersionCode: a.versionCode,
       versionName: a.versionName || '', message: a.message || '', force: !!a.force,
@@ -46,11 +54,11 @@ function updateMeta(u) {
   }
   return db.settings.update;
 }
-function appInfo(u) {
+function appInfo(u, currentVersionCode) {
   const seen = (u && u.filesSeenAt) || 0;
   return {
     maintenance: db.settings.maintenance,
-    update: updateMeta(u),
+    update: updateMeta(u, currentVersionCode),
     newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0,
     control: userControl(u)
   };
@@ -289,7 +297,7 @@ const server = http.createServer(async (req, res) => {
       db.sessions[token] = { username: u.username, created: Date.now(), deviceId: dc.id };
       u.lastLogin = Date.now(); u.device = String(b.device || '').slice(0, 120);
       await save();
-      return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u)));
+      return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u, b.versionCode)));
     }
     if (url.pathname === '/api/check' && req.method === 'POST') {
       if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير' });
@@ -303,7 +311,7 @@ const server = http.createServer(async (req, res) => {
       const dc = deviceCheck(u, b.deviceId, b.device);
       if (!dc.ok) return json(res, 403, dc);
       s.deviceId = dc.id; await save();
-      return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u)));
+      return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u, b.versionCode)));
     }
 
 
