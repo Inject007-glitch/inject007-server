@@ -1,5 +1,6 @@
 // Inject007 Remote Control server — zero dependencies, Node >= 18
-// Run: node server.js   (env: PORT, ADMIN_USER, ADMIN_PASS, DATA_FILE)
+// Run: node server.js   (env: PORT, ADMIN_USER, ADMIN_PASS, DATA_FILE,
+//   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, UPSTASH_REDIS_KEY)
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -10,12 +11,22 @@ const ADMIN_USER = process.env.ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.ADMIN_PASS || 'change-me-now';
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 
+const UPSTASH_URL = String(process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const UPSTASH_KEY = process.env.UPSTASH_REDIS_KEY || 'inject007:container:state:v1';
+const USE_REDIS = !!(UPSTASH_URL && UPSTASH_TOKEN);
+
 let db = { users: {}, sessions: {} };
 try { db = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch (e) {}
-db.users = db.users || {}; db.sessions = db.sessions || {};
-db.settings = db.settings || {};
-db.settings.maintenance = db.settings.maintenance || { on: false, message: 'التطبيق في وضع الصيانة، جرّب بعد شوية.' };
-db.settings.update = db.settings.update || { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+function normalizeDb() {
+  db = db && typeof db === 'object' ? db : {};
+  db.users = db.users || {}; db.sessions = db.sessions || {};
+  db.settings = db.settings || {};
+  db.settings.maintenance = db.settings.maintenance || { on: false, message: 'التطبيق في وضع الصيانة، جرّب بعد شوية.' };
+  db.settings.update = db.settings.update || { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+  db.rooms = db.rooms || {};
+}
+normalizeDb();
 function appInfo(u) {
   const seen = (u && u.filesSeenAt) || 0;
   return {
@@ -24,7 +35,51 @@ function appInfo(u) {
     newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0
   };
 }
-function save() { try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); } catch (e) { console.error('save', e); } }
+// Whole-state persistence: Upstash Redis REST when configured (survives
+// Render free-tier restarts/redeploys), local data.json mirror/fallback.
+// Saves are serialized through a queue so concurrent mutations cannot
+// overwrite each other out of order; each save carries the full state,
+// so a failed save self-heals on the next one.
+let saveQueue = Promise.resolve();
+async function redisCmd(pathSuffix, options) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const r = await fetch(UPSTASH_URL + pathSuffix, Object.assign({
+      headers: { Authorization: 'Bearer ' + UPSTASH_TOKEN },
+      signal: ctrl.signal
+    }, options || {}));
+    if (!r.ok) throw new Error('upstash http ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+function save() {
+  const snapshot = JSON.stringify(db);
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2)); }
+  catch (e) { console.error('save file', e); }
+  if (!USE_REDIS) return Promise.resolve();
+  saveQueue = saveQueue.then(async () => {
+    await redisCmd('/set/' + encodeURIComponent(UPSTASH_KEY),
+      { method: 'POST', body: snapshot });
+  }).catch(e => console.error('save upstash', e && e.message || e));
+  return saveQueue;
+}
+async function initPersistence() {
+  if (!USE_REDIS) { console.log('persistence: data.json file'); return; }
+  try {
+    const out = await redisCmd('/get/' + encodeURIComponent(UPSTASH_KEY));
+    if (out && typeof out.result === 'string' && out.result) {
+      db = JSON.parse(out.result);
+      normalizeDb();
+      console.log('persistence: upstash redis (state loaded)');
+    } else {
+      console.log('persistence: upstash redis (empty, migrating local state)');
+      await save();
+    }
+  } catch (e) {
+    console.error('persistence: upstash load failed, using data.json fallback', e && e.message || e);
+  }
+}
 
 function hashPass(pass, salt) {
   salt = salt || crypto.randomBytes(16).toString('hex');
@@ -158,6 +213,31 @@ ${msg ? `<p>${esc(msg)}</p>` : ''}
 <form method="post" action="/admin/logout"><button class="gray">خروج</button></form>`);
 }
 
+
+// ---- voice rooms (Inject007 Voice) ----
+db.rooms = db.rooms || {};
+const GIFTS = { heart:{name:'قلب',emoji:'❤️',cost:10}, rose:{name:'وردة',emoji:'🌹',cost:50},
+  crown:{name:'تاج',emoji:'👑',cost:200}, car:{name:'سيارة',emoji:'🚗',cost:1000} };
+function roomPublic(r){return {id:r.id,name:r.name,owner:r.owner,created:r.created,
+  members:Object.keys(r.members||{}).length,
+  seats:(r.seats||[]).map(x=>({user:x.user||null,locked:!!x.locked,mic:!!x.mic}))};}
+function newRoom(name,owner){const id=crypto.randomBytes(6).toString('hex');
+  const r={id,name:String(name||'غرفة صوتية').slice(0,60),owner,created:Date.now(),
+    members:{},seats:Array.from({length:13},()=>({user:null,locked:false,mic:false})),events:[],seq:0};
+  db.rooms[id]=r;return r;}
+function roomEvent(r,type,data){r.seq=(r.seq||0)+1;const e=Object.assign({seq:r.seq,type,at:Date.now()},data||{});
+  r.events.push(e);if(r.events.length>200)r.events=r.events.slice(-200);return e;}
+// default room is ensured after persistence load, before listen
+const voiceSockets=new Map(); // socket -> {username,roomId}
+function wsSend(sock,opcode,payload){try{
+  const len=payload.length;let head;
+  if(len<126){head=Buffer.from([0x80|opcode,len]);}
+  else if(len<65536){head=Buffer.alloc(4);head[0]=0x80|opcode;head[1]=126;head.writeUInt16BE(len,2);}
+  else{head=Buffer.alloc(10);head[0]=0x80|opcode;head[1]=127;head.writeBigUInt64BE(BigInt(len),2);}
+  sock.write(Buffer.concat([head,payload]));}catch(e){}}
+function wsBroadcast(roomId,except,opcode,payload){
+  for(const [sock,info] of voiceSockets) if(info.roomId===roomId&&sock!==except) wsSend(sock,opcode,payload);}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
@@ -170,7 +250,7 @@ const server = http.createServer(async (req, res) => {
 <input name="password" type="password" placeholder="كلمة سر الأدمن" required>
 <button>دخول لوحة التحكم</button></form>`));
     }
-    if (url.pathname === '/health') return json(res, 200, { ok: true });
+    if (url.pathname === '/health') return json(res, 200, { ok: true, persistence: USE_REDIS ? 'upstash' : 'file' });
 
     if (url.pathname === '/api/login' && req.method === 'POST') {
       if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير، استنى دقيقة' });
@@ -185,7 +265,7 @@ const server = http.createServer(async (req, res) => {
       const token = crypto.randomBytes(24).toString('hex');
       db.sessions[token] = { username: u.username, created: Date.now(), deviceId: dc.id };
       u.lastLogin = Date.now(); u.device = String(b.device || '').slice(0, 120);
-      save();
+      await save();
       return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u)));
     }
     if (url.pathname === '/api/check' && req.method === 'POST') {
@@ -199,7 +279,7 @@ const server = http.createServer(async (req, res) => {
       if (!st.ok) return json(res, 403, st);
       const dc = deviceCheck(u, b.deviceId, b.device);
       if (!dc.ok) return json(res, 403, dc);
-      s.deviceId = dc.id; save();
+      s.deviceId = dc.id; await save();
       return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u)));
     }
 
@@ -222,7 +302,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/files/seen' && req.method === 'POST') {
       const u = authUser(req);
       if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
-      u.filesSeenAt = Date.now(); save();
+      u.filesSeenAt = Date.now(); await save();
       return json(res, 200, { ok: true, newFiles: 0 });
     }
     if (url.pathname === '/api/files/deletions' && req.method === 'GET') {
@@ -236,8 +316,80 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       const ids = Array.isArray(b.ids) ? b.ids.map(String) : [];
       u.tombstones = (u.tombstones || []).filter(t => !ids.includes(t.fileId));
-      save();
+      await save();
       return json(res, 200, { ok: true, remaining: u.tombstones.length });
+    }
+
+
+    // ---- voice rooms API ----
+    if (url.pathname === '/api/voice/register' && req.method === 'POST') {
+      if (rateLimited(ip)) return json(res,429,{ok:false,message:'محاولات كتير، استنى دقيقة'});
+      const b=await readBody(req); const name=String(b.username||'').trim().slice(0,30);
+      if(name.length<3||String(b.password||'').length<4)
+        return json(res,400,{ok:false,message:'اسم المستخدم 3 حروف على الأقل وكلمة السر 4 على الأقل'});
+      if(db.users[name]) return json(res,409,{ok:false,message:'الحساب موجود، سجّل دخول'});
+      db.users[name]={username:name,passHash:hashPass(b.password),enabled:true,expires:null,
+        created:Date.now(),lastLogin:null,device:'',files:[],points:1000,voice:true};
+      await save(); return json(res,200,{ok:true,message:'تم إنشاء الحساب، سجّل دخول'});
+    }
+    if (url.pathname.startsWith('/api/voice/')) {
+      const u=authUser(req);
+      if(!u) return json(res,401,{ok:false,message:'الجلسة انتهت، سجّل دخول تاني'});
+      if(u.points==null)u.points=1000;
+      if(url.pathname==='/api/voice/me'&&req.method==='GET')
+        return json(res,200,{ok:true,username:u.username,points:u.points,gifts:GIFTS});
+      if(url.pathname==='/api/voice/rooms'&&req.method==='GET')
+        return json(res,200,{ok:true,rooms:Object.values(db.rooms).map(roomPublic)});
+      if(url.pathname==='/api/voice/rooms'&&req.method==='POST'){
+        const b=await readBody(req); const r=newRoom(b.name,u.username);
+        roomEvent(r,'system',{text:'تم إنشاء الغرفة'}); await save();
+        return json(res,200,{ok:true,room:roomPublic(r)});}
+      const vm=url.pathname.match(/^\/api\/voice\/rooms\/([a-f0-9]+)\/(join|leave|seat|chat|gift|state|mic)$/);
+      if(vm){
+        const r=db.rooms[vm[1]]; if(!r) return json(res,404,{ok:false,message:'الغرفة مش موجودة'});
+        const act=vm[2];
+        if(act==='state'&&req.method==='GET'){
+          const since=parseInt(url.searchParams.get('since')||'0',10)||0;
+          return json(res,200,{ok:true,room:roomPublic(r),points:u.points,seq:r.seq||0,
+            events:(r.events||[]).filter(e=>e.seq>since)});}
+        const b=await readBody(req);
+        if(act==='join'){r.members[u.username]=Date.now();
+          roomEvent(r,'join',{user:u.username,text:u.username+' دخل الغرفة'});await save();
+          return json(res,200,{ok:true,room:roomPublic(r),seq:r.seq,points:u.points});}
+        if(act==='leave'){delete r.members[u.username];
+          for(const st of r.seats) if(st.user===u.username){st.user=null;st.mic=false;}
+          roomEvent(r,'leave',{user:u.username,text:u.username+' خرج'});await save();
+          return json(res,200,{ok:true});}
+        if(act==='seat'){const i=parseInt(b.seat,10);
+          if(!(i>=0&&i<13)) return json(res,400,{ok:false,message:'مقعد غلط'});
+          const st=r.seats[i];
+          if(b.action==='lock'||b.action==='unlock'){
+            if(r.owner!==u.username) return json(res,403,{ok:false,message:'صاحب الغرفة بس يقفل المقاعد'});
+            st.locked=b.action==='lock'; if(st.locked&&st.user&&st.user!==u.username){st.user=null;st.mic=false;}
+          } else if(b.action==='take'){
+            if(st.locked) return json(res,403,{ok:false,message:'المقعد مقفل'});
+            if(st.user&&st.user!==u.username) return json(res,409,{ok:false,message:'المقعد مشغول'});
+            for(const x of r.seats) if(x.user===u.username){x.user=null;x.mic=false;}
+            st.user=u.username;
+          } else if(b.action==='leave'){ if(st.user===u.username){st.user=null;st.mic=false;} }
+          roomEvent(r,'seat',{user:u.username,seat:i});await save();
+          return json(res,200,{ok:true,room:roomPublic(r)});}
+        if(act==='mic'){for(const st of r.seats) if(st.user===u.username) st.mic=!!b.on;
+          roomEvent(r,'mic',{user:u.username,on:!!b.on});await save();
+          return json(res,200,{ok:true,room:roomPublic(r)});}
+        if(act==='chat'){const text=String(b.text||'').trim().slice(0,300);
+          if(!text) return json(res,400,{ok:false,message:'اكتب رسالة'});
+          const e=roomEvent(r,'chat',{user:u.username,text});await save();
+          return json(res,200,{ok:true,event:e});}
+        if(act==='gift'){const g=GIFTS[b.gift];
+          if(!g) return json(res,400,{ok:false,message:'هدية مش موجودة'});
+          if(u.points<g.cost) return json(res,403,{ok:false,message:'نقاطك مش كفاية'});
+          u.points-=g.cost;
+          const e=roomEvent(r,'gift',{user:u.username,gift:b.gift,emoji:g.emoji,
+            giftName:g.name,to:String(b.to||'الغرفة').slice(0,30)});await save();
+          return json(res,200,{ok:true,event:e,points:u.points});}
+      }
+      return json(res,404,{ok:false,message:'not found'});
     }
 
     // ---- admin API (for in-app إدارة الحسابات) ----
@@ -253,6 +405,25 @@ const server = http.createServer(async (req, res) => {
         return json(res, 401, { ok: false, message: 'بيانات الأدمن غلط' });
       }
       if (!isAdminApi(req)) return json(res, 401, { ok: false, message: 'جلسة الإدارة انتهت، ادخل تاني' });
+
+      // ---- admin voice control ----
+      if (url.pathname === '/api/admin/voice/overview' && req.method === 'GET') {
+        return json(res,200,{ok:true,
+          users:Object.values(db.users).map(u=>Object.assign(publicUser(u),{points:u.points||0})),
+          rooms:Object.values(db.rooms||{}).map(roomPublic), settings:db.settings, gifts:GIFTS});
+      }
+      const av=url.pathname.match(/^\/api\/admin\/voice\/(points|rooms\/([a-f0-9]+)\/delete)$/);
+      if(av&&req.method==='POST'){
+        const b=await readBody(req);
+        if(av[1]==='points'){const u=db.users[String(b.username||'')];
+          if(!u) return json(res,404,{ok:false,message:'الحساب مش موجود'});
+          u.points=Math.max(0,(u.points||0)+(parseInt(b.amount,10)||0));await save();
+          return json(res,200,{ok:true,points:u.points,message:'نقاط '+u.username+': '+u.points});}
+        const r=(db.rooms||{})[av[2]];
+        if(!r) return json(res,404,{ok:false,message:'الغرفة مش موجودة'});
+        delete db.rooms[av[2]];await save();
+        return json(res,200,{ok:true,message:'تم حذف غرفة '+r.name});
+      }
       if (url.pathname === '/api/admin/users' && req.method === 'GET') {
         return json(res, 200, { ok: true, users: Object.values(db.users).map(publicUser) });
       }
@@ -276,7 +447,7 @@ const server = http.createServer(async (req, res) => {
             force: !!b.update.force
           };
         }
-        save();
+        await save();
         return json(res, 200, { ok: true, settings: db.settings, message: 'تم حفظ الإعدادات' });
       }
       if (url.pathname === '/api/admin/users' && req.method === 'POST') {
@@ -288,7 +459,7 @@ const server = http.createServer(async (req, res) => {
         db.users[name] = { username: name, passHash: hashPass(b.password), enabled: true,
           expires: days > 0 ? Date.now() + days * 86400000 : null,
           created: Date.now(), lastLogin: null, device: '', files: [] };
-        save();
+        await save();
         return json(res, 200, { ok: true, user: publicUser(db.users[name]), message: 'تمت إضافة حساب ' + name });
       }
       const fm = url.pathname.match(/^\/api\/admin\/users\/([^/]+)\/files(?:\/([a-f0-9]+))?$/);
@@ -310,7 +481,7 @@ const server = http.createServer(async (req, res) => {
           if (buf.length > MAX_FILE) return json(res, 413, { ok: false, message: 'الملف أكبر من 5 ميجا' });
           const f = { id: crypto.randomBytes(12).toString('hex'), name: filename,
             size: buf.length, uploaded: Date.now(), dataBase64: buf.toString('base64') };
-          u.files.push(f); save();
+          u.files.push(f); await save();
           return json(res, 200, { ok: true, file: fileMeta(f), message: 'تم رفع ' + filename + ' لحساب ' + name });
         }
         if (req.method === 'DELETE' && !fm[2]) {
@@ -320,7 +491,7 @@ const server = http.createServer(async (req, res) => {
             u.tombstones = u.tombstones || [];
             for (const f of gone) u.tombstones.push({ fileId: f.id, filename: f.name, at: Date.now() });
           }
-          u.files = []; save();
+          u.files = []; await save();
           return json(res, 200, { ok: true, deleted: n, fromUser,
             message: 'تم حذف كل ملفات ' + name + ' (' + n + ')' + (fromUser ? ' وهيتمسحوا من عند المستخدم كمان' : ' من السحابة بس') });
         }
@@ -333,7 +504,7 @@ const server = http.createServer(async (req, res) => {
             u.tombstones = u.tombstones || [];
             u.tombstones.push({ fileId: gone.id, filename: gone.name, at: Date.now() });
           }
-          save();
+          await save();
           return json(res, 200, { ok: true, fromUser,
             message: 'تم حذف ' + gone.name + (fromUser ? ' وهيتمسح من عند المستخدم كمان' : ' من السحابة بس') });
         }
@@ -345,14 +516,14 @@ const server = http.createServer(async (req, res) => {
         const action = m[3] || '';
         if (!db.users[name]) return json(res, 404, { ok: false, message: 'الحساب مش موجود' });
         if (req.method === 'DELETE' && !action) {
-          delete db.users[name]; killSessions(name); save();
+          delete db.users[name]; killSessions(name); await save();
           return json(res, 200, { ok: true, message: 'تم حذف ' + name });
         }
         const b = await readBody(req);
         if (req.method === 'POST' && action === 'toggle') {
           db.users[name].enabled = (typeof b.enabled === 'boolean') ? b.enabled : !db.users[name].enabled;
           if (!db.users[name].enabled) killSessions(name);
-          save();
+          await save();
           return json(res, 200, { ok: true, user: publicUser(db.users[name]),
             message: (db.users[name].enabled ? 'تم تفعيل ' : 'تم إيقاف ') + name });
         }
@@ -360,13 +531,13 @@ const server = http.createServer(async (req, res) => {
           delete db.users[name].boundDeviceId;
           delete db.users[name].boundDeviceName;
           delete db.users[name].boundDeviceAt;
-          killSessions(name); save();
+          killSessions(name); await save();
           return json(res, 200, { ok: true, user: publicUser(db.users[name]),
             message: 'تم فك ربط جهاز ' + name + '، أول جهاز يدخل بعد كده هيرتبط بيه الحساب' });
         }
         if (req.method === 'POST' && action === 'password') {
           if (!b.password) return json(res, 400, { ok: false, message: 'اكتب كلمة سر جديدة' });
-          db.users[name].passHash = hashPass(b.password); killSessions(name); save();
+          db.users[name].passHash = hashPass(b.password); killSessions(name); await save();
           return json(res, 200, { ok: true, message: 'تم تغيير كلمة سر ' + name });
         }
       }
@@ -403,7 +574,7 @@ const server = http.createServer(async (req, res) => {
           expires: days > 0 ? Date.now() + days * 86400000 : null,
           created: Date.now(), lastLogin: null, device: '', files: []
         };
-        save();
+        await save();
         return redirect(res, '/?msg=' + encodeURIComponent('تمت إضافة حساب ' + name));
       }
       if (url.pathname === '/admin/toggle' && db.users[name]) {
@@ -412,21 +583,21 @@ const server = http.createServer(async (req, res) => {
           for (const t of Object.keys(db.sessions))
             if (db.sessions[t].username === name) delete db.sessions[t];
         }
-        save();
+        await save();
         return redirect(res, '/?msg=' + encodeURIComponent((db.users[name].enabled ? 'تم تفعيل ' : 'تم إيقاف ') + name));
       }
       if (url.pathname === '/admin/delete') {
         delete db.users[name];
         for (const t of Object.keys(db.sessions))
           if (db.sessions[t].username === name) delete db.sessions[t];
-        save();
+        await save();
         return redirect(res, '/?msg=' + encodeURIComponent('تم حذف ' + name));
       }
       if (url.pathname === '/admin/reset' && db.users[name] && b.password) {
         db.users[name].passHash = hashPass(b.password);
         for (const t of Object.keys(db.sessions))
           if (db.sessions[t].username === name) delete db.sessions[t];
-        save();
+        await save();
         return redirect(res, '/?msg=' + encodeURIComponent('تم تغيير كلمة سر ' + name));
       }
       return redirect(res, '/');
@@ -437,4 +608,39 @@ const server = http.createServer(async (req, res) => {
     json(res, 500, { ok: false, message: 'server error' });
   }
 });
-server.listen(PORT, () => console.log('Inject007 remote server on port', PORT));
+
+// WebSocket PCM voice relay: /ws/voice?token=..&room=..
+server.on('upgrade',(req,sock)=>{
+  const url=new URL(req.url,'http://x');
+  if(url.pathname!=='/ws/voice'){sock.destroy();return;}
+  const sess=db.sessions[String(url.searchParams.get('token')||'')];
+  const roomId=String(url.searchParams.get('room')||'');
+  if(!sess||!db.rooms[roomId]){sock.destroy();return;}
+  const key=req.headers['sec-websocket-key']||'';
+  const accept=crypto.createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
+  voiceSockets.set(sock,{username:sess.username,roomId});
+  let buf=Buffer.alloc(0);
+  sock.on('data',chunk=>{buf=Buffer.concat([buf,chunk]);
+    while(buf.length>=2){const opcode=buf[0]&0x0f;const masked=(buf[1]&0x80)!==0;
+      let len=buf[1]&0x7f,off=2;
+      if(len===126){if(buf.length<4)return;len=buf.readUInt16BE(2);off=4;}
+      else if(len===127){if(buf.length<10)return;len=Number(buf.readBigUInt64BE(2));off=10;}
+      if(len>262144){sock.destroy();return;}
+      const maskOff=off; if(masked)off+=4;
+      if(buf.length<off+len)return;
+      let payload=Buffer.from(buf.slice(off,off+len));
+      if(masked){const m=buf.slice(maskOff,maskOff+4);
+        for(let i=0;i<payload.length;i++)payload[i]^=m[i%4];}
+      buf=buf.slice(off+len);
+      if(opcode===8){sock.end();return;}
+      if(opcode===9){wsSend(sock,10,payload);continue;}
+      if(opcode===1||opcode===2) wsBroadcast(roomId,sock,opcode,payload);
+    }});
+  const bye=()=>voiceSockets.delete(sock);
+  sock.on('close',bye);sock.on('error',bye);
+});
+initPersistence().then(async () => {
+  if (!Object.keys(db.rooms).length) { newRoom('غرفة Inject⁰⁰⁷ العامة', 'admin'); await save(); }
+  server.listen(PORT, () => console.log('Inject007 remote server on port', PORT));
+});
