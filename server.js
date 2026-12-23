@@ -24,6 +24,7 @@ function normalizeDb() {
   db.settings = db.settings || {};
   db.settings.maintenance = db.settings.maintenance || { on: false, message: 'التطبيق في وضع الصيانة، جرّب بعد شوية.' };
   db.settings.update = db.settings.update || { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+  db.appUpdate = db.appUpdate || null;
   db.rooms = db.rooms || {};
 }
 normalizeDb();
@@ -35,11 +36,21 @@ function userControl(u) {
     message: c.message && c.message.text ? c.message : { id: 0, text: '' }
   };
 }
+function updateMeta(u) {
+  const a = db.appUpdate;
+  if (a && a.dataBase64 && u && (a.target === 'all' || a.target === u.username)) {
+    return { id: a.id, target: a.target, latestVersionCode: a.versionCode,
+      versionName: a.versionName || '', message: a.message || '', force: !!a.force,
+      filename: a.filename || 'update.apk', size: a.size || 0, sha256: a.sha256 || '',
+      createdAt: a.createdAt || null, download: true };
+  }
+  return db.settings.update;
+}
 function appInfo(u) {
   const seen = (u && u.filesSeenAt) || 0;
   return {
     maintenance: db.settings.maintenance,
-    update: db.settings.update,
+    update: updateMeta(u),
     newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0,
     control: userControl(u)
   };
@@ -156,6 +167,9 @@ function isAdminApi(req){
 }
 
 const MAX_FILE = 5 * 1024 * 1024;
+const MAX_UPDATE_APK = 25 * 1024 * 1024;
+const UPDATE_CHUNK = 512 * 1024;
+const pendingUpdateUploads = new Map();
 function fileMeta(f){return {id:f.id,name:f.name,size:f.size,uploaded:f.uploaded};}
 function authUser(req){
   const h=req.headers['authorization']||'';
@@ -292,6 +306,23 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u)));
     }
 
+
+    // ---- in-app UPDATE download (v24): binary APK, account-targeted ----
+    if (url.pathname === '/api/update/download' && req.method === 'GET') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت، سجّل دخول تاني' });
+      const a = db.appUpdate;
+      if (!a || !a.dataBase64 || (a.target !== 'all' && a.target !== u.username))
+        return json(res, 404, { ok: false, message: 'مفيش تحديث متاح لحسابك' });
+      if (url.searchParams.get('id') && url.searchParams.get('id') !== a.id)
+        return json(res, 409, { ok: false, message: 'التحديث اتغير، اقفل وافتح الحاوية تاني' });
+      const buf = Buffer.from(a.dataBase64, 'base64');
+      res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': buf.length,
+        'Content-Disposition': 'attachment; filename="update.apk"',
+        'X-Update-Id': a.id, 'X-Update-Sha256': a.sha256 || '' });
+      return res.end(buf);
+    }
 
     // ---- user cloud files ----
     if (url.pathname === '/api/files' && req.method === 'GET') {
@@ -496,6 +527,105 @@ const server = http.createServer(async (req, res) => {
         }
         await save();
         return json(res, 200, { ok: true, settings: db.settings, message: 'تم حفظ الإعدادات' });
+      }
+      // ---- in-app UPDATE upload (v24): chunked base64, target account/all ----
+      // Pending upload lives in memory only; the finished APK is stored in
+      // db.appUpdate (persistent state). Cap 25MB APK (~33MB base64 in state).
+      if (url.pathname === '/api/admin/update' && req.method === 'GET') {
+        const a = db.appUpdate;
+        return json(res, 200, { ok: true, update: a ? {
+          id: a.id, target: a.target, versionCode: a.versionCode,
+          versionName: a.versionName || '', message: a.message || '',
+          force: !!a.force, filename: a.filename, size: a.size,
+          sha256: a.sha256 || '', createdAt: a.createdAt } : null });
+      }
+      if (url.pathname === '/api/admin/update' && req.method === 'DELETE') {
+        const had = !!db.appUpdate; db.appUpdate = null; await save();
+        return json(res, 200, { ok: true, message: had ? 'تم إلغاء التحديث الحالي' : 'مفيش تحديث حالي أصلًا' });
+      }
+      if (url.pathname === '/api/admin/update/init' && req.method === 'POST') {
+        const b = await readBody(req);
+        const target = String(b.target || 'all').trim() || 'all';
+        const versionCode = parseInt(b.versionCode, 10) || 0;
+        const size = parseInt(b.size, 10) || 0;
+        const filename = String(b.filename || '').split(/[\\/]/).pop().trim().slice(0, 200);
+        if (target !== 'all' && !db.users[target])
+          return json(res, 404, { ok: false, message: 'الحساب المستهدف مش موجود: ' + target });
+        if (versionCode <= 0) return json(res, 400, { ok: false, message: 'اكتب رقم نسخة التحديث versionCode' });
+        if (!filename.toLowerCase().endsWith('.apk'))
+          return json(res, 400, { ok: false, message: 'اختار ملف APK للتحديث' });
+        if (size <= 0 || size > MAX_UPDATE_APK)
+          return json(res, 413, { ok: false, message: 'حجم ملف التحديث لازم يكون لحد 25 ميجا' });
+        const uploadId = crypto.randomBytes(12).toString('hex');
+        pendingUpdateUploads.set(uploadId, {
+          target, versionCode, versionName: String(b.versionName || '').trim().slice(0, 40),
+          message: String(b.message || '').trim().slice(0, 500), force: !!b.force,
+          filename, size, sha256: String(b.sha256 || '').trim().toLowerCase().slice(0, 64),
+          chunks: new Map(), received: 0, createdAt: Date.now()
+        });
+        return json(res, 200, { ok: true, uploadId, chunkSize: UPDATE_CHUNK,
+          message: 'جاهز لرفع التحديث على أجزاء' });
+      }
+      if (url.pathname === '/api/admin/update/chunk' && req.method === 'POST') {
+        const b = await readBody(req);
+        const up = pendingUpdateUploads.get(String(b.uploadId || ''));
+        if (!up) return json(res, 404, { ok: false, message: 'جلسة رفع التحديث انتهت، ارفع من جديد' });
+        const index = parseInt(b.index, 10);
+        if (!(index >= 0 && index < 10000)) return json(res, 400, { ok: false, message: 'رقم جزء غلط' });
+        let buf;
+        try { buf = Buffer.from(String(b.dataBase64 || ''), 'base64'); } catch (e) { buf = Buffer.alloc(0); }
+        if (!buf.length || buf.length > UPDATE_CHUNK + 1024)
+          return json(res, 400, { ok: false, message: 'جزء التحديث فاضي أو كبير زيادة' });
+        if (!up.chunks.has(index)) up.received += buf.length;
+        else up.received += buf.length - up.chunks.get(index).length;
+        if (up.received > MAX_UPDATE_APK) {
+          pendingUpdateUploads.delete(String(b.uploadId));
+          return json(res, 413, { ok: false, message: 'ملف التحديث أكبر من 25 ميجا' });
+        }
+        up.chunks.set(index, buf);
+        return json(res, 200, { ok: true, received: up.received, size: up.size });
+      }
+      if (url.pathname === '/api/admin/update/complete' && req.method === 'POST') {
+        const b = await readBody(req);
+        const uploadId = String(b.uploadId || '');
+        const up = pendingUpdateUploads.get(uploadId);
+        if (!up) return json(res, 404, { ok: false, message: 'جلسة رفع التحديث انتهت، ارفع من جديد' });
+        const count = up.chunks.size;
+        const parts = [];
+        for (let i = 0; i < count; i++) {
+          if (!up.chunks.has(i)) return json(res, 400, { ok: false, message: 'ناقص جزء رقم ' + (i + 1) + ' من التحديث' });
+          parts.push(up.chunks.get(i));
+        }
+        const buf = Buffer.concat(parts);
+        if (buf.length !== up.size) {
+          pendingUpdateUploads.delete(uploadId);
+          return json(res, 400, { ok: false, message: 'حجم التحديث وصل ناقص (' + buf.length + ' من ' + up.size + ')' });
+        }
+        if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+          pendingUpdateUploads.delete(uploadId);
+          return json(res, 400, { ok: false, message: 'الملف مش APK سليم' });
+        }
+        const sha = crypto.createHash('sha256').update(buf).digest('hex');
+        if (up.sha256 && up.sha256 !== sha) {
+          pendingUpdateUploads.delete(uploadId);
+          return json(res, 400, { ok: false, message: 'التحديث وصل تالف (بصمة الملف مختلفة)، ارفع من جديد' });
+        }
+        db.appUpdate = {
+          id: crypto.randomBytes(12).toString('hex'), target: up.target,
+          versionCode: up.versionCode, versionName: up.versionName,
+          message: up.message, force: up.force, filename: up.filename,
+          size: buf.length, sha256: sha, createdAt: Date.now(),
+          dataBase64: buf.toString('base64')
+        };
+        pendingUpdateUploads.delete(uploadId);
+        await save();
+        const a = db.appUpdate;
+        return json(res, 200, { ok: true, update: { id: a.id, target: a.target,
+          versionCode: a.versionCode, versionName: a.versionName, force: a.force,
+          filename: a.filename, size: a.size, sha256: a.sha256 },
+          message: 'تم إرسال UPDATE ' + (a.versionName || a.versionCode) +
+            (a.target === 'all' ? ' للكل' : ' لحساب ' + a.target) +
+            (a.force ? ' إجباري' : '') });
       }
       if (url.pathname === '/api/admin/users' && req.method === 'POST') {
         const b = await readBody(req);
