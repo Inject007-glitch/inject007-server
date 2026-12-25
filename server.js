@@ -164,8 +164,10 @@ function isAdmin(req) {
 }
 
 
-function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:u.boundDeviceId?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null,control:userControl(u),syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
-function deviceCheck(u,deviceId,deviceName){const id=String(deviceId||'').trim().slice(0,80);if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};if(u.boundDeviceId&&u.boundDeviceId!==id)return{ok:false,message:'الحساب مرتبط بجهاز تاني'};if(!u.boundDeviceId){u.boundDeviceId=id;u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
+function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:(u.boundDeviceId||(u.boundDeviceIds&&u.boundDeviceIds.length))?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null,control:userControl(u),lastSeen:u.lastSeen||u.lastLogin||null,online:!!(u.lastSeen&&Date.now()-u.lastSeen<180000),copiesCount:Math.max(u.copiesCount||0,(u.copyFolders||[]).length),copyFolders:u.copyFolders||[],appVersionCode:u.appVersionCode||0,filesCount:(u.files||[]).length,updateInstalled:!!u.updateDoneId,syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
+function boundIds(u){const out=[];if(u&&u.boundDeviceId)out.push(String(u.boundDeviceId));if(u&&Array.isArray(u.boundDeviceIds))for(const x of u.boundDeviceIds)if(x&&!out.includes(String(x)))out.push(String(x));return out;}
+function presentedIds(body){const b=(body&&typeof body==='object')?body:{deviceId:body};const raw=[b.deviceId,b.legacyDeviceId].concat(Array.isArray(b.deviceAltIds)?b.deviceAltIds:[]);const out=[];for(const x of raw){const id=String(x||'').trim().slice(0,96);if(id&&!out.includes(id))out.push(id);}return out.slice(0,6);}
+function deviceCheck(u,body,deviceName){const ids=presentedIds(body);const id=ids[0]||'';if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};const bound=boundIds(u);if(bound.length&&!ids.some(x=>bound.includes(x)))return{ok:false,message:'الحساب مرتبط بجهاز تاني'};const merged=[];for(const x of [id].concat(ids,bound))if(x&&!merged.includes(x))merged.push(x);u.boundDeviceId=id;u.boundDeviceIds=merged.slice(0,8);if(!bound.length||bound[0]!==id){u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
 function killSessions(name){for(const t of Object.keys(db.sessions)) if(db.sessions[t].username===name) delete db.sessions[t];}
 function isAdminApi(req){
   const h=req.headers['authorization']||'';
@@ -187,7 +189,7 @@ function authUser(req){
   if(!sess) return null;
   const u=db.users[sess.username];
   if(!u || !userStatus(u).ok) return null;
-  if(u.boundDeviceId && sess.deviceId!==u.boundDeviceId) return null;
+  const _b=boundIds(u); if(_b.length && !_b.includes(String(sess.deviceId||''))) return null;
   return u;
 }
 function userStatus(u) {
@@ -291,13 +293,29 @@ const server = http.createServer(async (req, res) => {
         return json(res, 401, { ok: false, message: 'اسم المستخدم أو كلمة السر غلط' });
       const st = userStatus(u);
       if (!st.ok) return json(res, 403, st);
-      const dc = deviceCheck(u, b.deviceId, b.device);
+      const dc = deviceCheck(u, b, b.device);
       if (!dc.ok) return json(res, 403, dc);
       const token = crypto.randomBytes(24).toString('hex');
       db.sessions[token] = { username: u.username, created: Date.now(), deviceId: dc.id };
-      u.lastLogin = Date.now(); u.device = String(b.device || '').slice(0, 120);
+      u.lastLogin = Date.now(); u.lastSeen = Date.now(); u.copiesCount = parseInt(b.copiesCount,10)||u.copiesCount||0; u.appVersionCode = parseInt(b.versionCode,10)||u.appVersionCode||0; u.device = String(b.device || '').slice(0, 120);
       await save();
       return json(res, 200, Object.assign({ ok: true, token, username: u.username, expires: u.expires || null, message: 'أهلًا بيك' }, appInfo(u, b.versionCode)));
+    }
+    if (url.pathname === '/api/device-login' && req.method === 'POST') {
+      if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير' });
+      const b = await readBody(req);
+      const ids = presentedIds(b);
+      const u = Object.values(db.users).find(x => boundIds(x).some(id => ids.includes(id)));
+      if (!u) return json(res, 401, { ok: false, message: 'الجهاز ده مش مربوط بحساب' });
+      const st = userStatus(u);
+      if (!st.ok) return json(res, 403, st);
+      const dc = deviceCheck(u, b, b.device);
+      if (!dc.ok) return json(res, 403, dc);
+      const token = crypto.randomBytes(24).toString('hex');
+      db.sessions[token] = { username: u.username, created: Date.now(), deviceId: dc.id };
+      u.lastLogin = Date.now(); u.lastSeen = Date.now(); u.copiesCount = parseInt(b.copiesCount,10)||u.copiesCount||0; u.appVersionCode = parseInt(b.versionCode,10)||u.appVersionCode||0; u.device = String(b.device || '').slice(0, 120);
+      await save();
+      return json(res, 200, Object.assign({ ok: true, token, username: u.username, deviceLogin: true, expires: u.expires || null }, appInfo(u, b.versionCode)));
     }
     if (url.pathname === '/api/check' && req.method === 'POST') {
       if (rateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير' });
@@ -307,9 +325,9 @@ const server = http.createServer(async (req, res) => {
       if (!s || s.username !== uname) {
         // v30: session never disconnects while account is bound to this device.
         const bu = db.users[uname];
-        if (bu && bu.boundDeviceId && String(b.deviceId || '') === bu.boundDeviceId && userStatus(bu).ok) {
+        if (bu && boundIds(bu).length && presentedIds(b).some(x=>boundIds(bu).includes(x)) && userStatus(bu).ok) {
           const nt = crypto.randomBytes(24).toString('hex');
-          db.sessions[nt] = { username: uname, created: Date.now(), deviceId: bu.boundDeviceId };
+          const dc0=deviceCheck(bu,b,b.device); db.sessions[nt] = { username: uname, created: Date.now(), deviceId: dc0.id };
           await save();
           return json(res, 200, Object.assign({ ok: true, token: nt, restored: true, expires: bu.expires || null }, appInfo(bu, b.versionCode)));
         }
@@ -318,9 +336,9 @@ const server = http.createServer(async (req, res) => {
       const u = db.users[s.username];
       const st = userStatus(u);
       if (!st.ok) return json(res, 403, st);
-      const dc = deviceCheck(u, b.deviceId, b.device);
+      const dc = deviceCheck(u, b, b.device);
       if (!dc.ok) return json(res, 403, dc);
-      s.deviceId = dc.id; await save();
+      s.deviceId = dc.id; u.lastSeen = Date.now(); u.copiesCount = parseInt(b.copiesCount,10)||u.copiesCount||0; u.appVersionCode = parseInt(b.versionCode,10)||u.appVersionCode||0; await save();
       return json(res, 200, Object.assign({ ok: true, expires: u.expires || null }, appInfo(u, b.versionCode)));
     }
 
@@ -342,6 +360,16 @@ const server = http.createServer(async (req, res) => {
       return res.end(buf);
     }
 
+    if (url.pathname === '/api/copy-folders' && req.method === 'POST') {
+      const u = authUser(req);
+      if (!u) return json(res, 401, { ok: false, message: 'الجلسة انتهت' });
+      const b = await readBody(req); const copy = parseInt(b.copy, 10);
+      if (!(copy >= 0 && copy < 100)) return json(res, 400, { ok: false, message: 'رقم نسخة غير صالح' });
+      u.copyFolders = u.copyFolders || [];
+      if (!u.copyFolders.includes(copy)) { u.copyFolders.push(copy); u.copyFolders.sort((a,b)=>a-b); }
+      u.copiesCount = Math.max(u.copiesCount||0, u.copyFolders.length, copy+1); u.lastSeen = Date.now(); await save();
+      return json(res, 200, { ok: true, copyFolders: u.copyFolders });
+    }
     // ---- user cloud files ----
     if (url.pathname === '/api/files' && req.method === 'GET') {
       const u = authUser(req);
@@ -723,7 +751,7 @@ const server = http.createServer(async (req, res) => {
             message: (db.users[name].enabled ? 'تم تفعيل ' : 'تم إيقاف ') + name });
         }
         if (req.method === 'POST' && action === 'unbind-device') {
-          delete db.users[name].boundDeviceId;
+          delete db.users[name].boundDeviceId; delete db.users[name].boundDeviceIds;
           delete db.users[name].boundDeviceName;
           delete db.users[name].boundDeviceAt;
           killSessions(name); await save();
