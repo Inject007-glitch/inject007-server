@@ -60,7 +60,9 @@ function appInfo(u, currentVersionCode) {
     maintenance: db.settings.maintenance,
     update: updateMeta(u, currentVersionCode),
     newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0,
-    control: userControl(u)
+    control: userControl(u),
+    subscription: u ? subscriptionInfo(u) : null,
+    expires: u ? (u.expires || null) : null
   };
 }
 // Whole-state persistence: Upstash Redis REST when configured (survives
@@ -164,7 +166,16 @@ function isAdmin(req) {
 }
 
 
-function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:(u.boundDeviceId||(u.boundDeviceIds&&u.boundDeviceIds.length))?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null}:null,control:userControl(u),lastSeen:u.lastSeen||u.lastLogin||null,online:!!(u.lastSeen&&Date.now()-u.lastSeen<180000),copiesCount:Math.max(u.copiesCount||0,(u.copyFolders||[]).length),copyFolders:u.copyFolders||[],appVersionCode:u.appVersionCode||0,filesCount:(u.files||[]).length,updateInstalled:!!u.updateDoneId,syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
+function subscriptionInfo(u){const exp=u&&u.expires?Number(u.expires):null;const now=Date.now();return {permanent:!exp,expires:exp,expired:!!(exp&&now>exp),remainingMs:exp?Math.max(0,exp-now):null,remainingDays:exp?Math.max(0,Math.ceil((exp-now)/86400000)):null};}
+function computeExpiry(u,b){const mode=String((b&&b.mode)||'').toLowerCase();const now=Date.now();
+ if(mode==='permanent'||b.permanent===true||b.expires===null&&mode==='permanent')return null;
+ if(mode==='custom'||b.expiresAt){const t=typeof b.expiresAt==='number'?b.expiresAt:Date.parse(String(b.expiresAt||b.customDate||''));if(!t||isNaN(t))throw new Error('اكتب تاريخ انتهاء صحيح');if(t<=now)throw new Error('تاريخ الانتهاء لازم يكون في المستقبل');return t;}
+ const months=parseInt(b.months,10)||0;const days=parseInt(b.days,10)||0;
+ if(mode==='months'||months>0){if(months<1||months>120)throw new Error('الشهور من 1 لحد 120');const base=(b.extend&&u&&u.expires&&u.expires>now)?new Date(u.expires):new Date(now);base.setMonth(base.getMonth()+months);return base.getTime();}
+ if(days>0){if(days>3650)throw new Error('الأيام لحد 3650');const base=(b.extend&&u&&u.expires&&u.expires>now)?u.expires:now;return base+days*86400000;}
+ if(mode==='permanent')return null;
+ throw new Error('اختار دائم أو مدة بالأيام أو الشهور أو تاريخ مخصص');}
+function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:(u.boundDeviceId||(u.boundDeviceIds&&u.boundDeviceIds.length))?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null,id:String(u.boundDeviceId||(u.boundDeviceIds||[])[0]||'')}:null,subscription:subscriptionInfo(u),control:userControl(u),lastSeen:u.lastSeen||u.lastLogin||null,online:!!(u.lastSeen&&Date.now()-u.lastSeen<180000),copiesCount:Math.max(u.copiesCount||0,(u.copyFolders||[]).length),copyFolders:u.copyFolders||[],appVersionCode:u.appVersionCode||0,filesCount:(u.files||[]).length,updateInstalled:!!u.updateDoneId,syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
 function boundIds(u){const out=[];if(u&&u.boundDeviceId)out.push(String(u.boundDeviceId));if(u&&Array.isArray(u.boundDeviceIds))for(const x of u.boundDeviceIds)if(x&&!out.includes(String(x)))out.push(String(x));return out;}
 function presentedIds(body){const b=(body&&typeof body==='object')?body:{deviceId:body};const raw=[b.deviceId,b.legacyDeviceId].concat(Array.isArray(b.deviceAltIds)?b.deviceAltIds:[]);const out=[];for(const x of raw){const id=String(x||'').trim().slice(0,96);if(id&&!out.includes(id))out.push(id);}return out.slice(0,6);}
 function deviceCheck(u,body,deviceName){const ids=presentedIds(body);const id=ids[0]||'';if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};const bound=boundIds(u);if(bound.length&&!ids.some(x=>bound.includes(x)))return{ok:false,message:'الحساب مرتبط بجهاز تاني'};const merged=[];for(const x of [id].concat(ids,bound))if(x&&!merged.includes(x))merged.push(x);u.boundDeviceId=id;u.boundDeviceIds=merged.slice(0,8);if(!bound.length||bound[0]!==id){u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
@@ -195,7 +206,7 @@ function authUser(req){
 function userStatus(u) {
   if (!u) return { ok: false, message: 'الحساب مش موجود' };
   if (!u.enabled) return { ok: false, message: 'حسابك موقوف. كلم المسؤول.' };
-  if (u.expires && Date.now() > u.expires) return { ok: false, message: 'حسابك انتهى. كلم المسؤول للتجديد.' };
+  if (u.expires && Date.now() > u.expires) return { ok: false, expired:true, subscription:subscriptionInfo(u), message: 'اشتراكك انتهى. كلم المسؤول للتجديد.' };
   return { ok: true };
 }
 
@@ -678,9 +689,11 @@ const server = http.createServer(async (req, res) => {
         const name = String(b.username || '').trim();
         if (!name || !b.password) return json(res, 400, { ok: false, message: 'اكتب اسم المستخدم وكلمة السر' });
         if (db.users[name]) return json(res, 409, { ok: false, message: 'الحساب موجود أصلًا' });
-        const days = parseInt(b.days, 10);
+        let newExpires = null;
+        try { newExpires = (b.mode || b.months || b.expiresAt || b.permanent) ? computeExpiry(null, b) : ((parseInt(b.days,10)>0) ? Date.now() + parseInt(b.days,10)*86400000 : null); }
+        catch(e){ return json(res,400,{ok:false,message:e.message}); }
         db.users[name] = { username: name, passHash: hashPass(b.password), enabled: true,
-          expires: days > 0 ? Date.now() + days * 86400000 : null,
+          expires: newExpires,
           created: Date.now(), lastLogin: null, device: '', files: [] };
         await save();
         return json(res, 200, { ok: true, user: publicUser(db.users[name]), message: 'تمت إضافة حساب ' + name });
@@ -733,7 +746,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 404, { ok: false, message: 'not found' });
       }
-      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password|unbind-device|control))?$/);
+      const m = url.pathname.match(/^\/api\/admin\/users\/([^/]+)(\/(toggle|password|unbind-device|control|subscription|renew))?$/);
       if (m) {
         const name = decodeURIComponent(m[1]);
         const action = m[3] || '';
@@ -743,6 +756,14 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ok: true, message: 'تم حذف ' + name });
         }
         const b = await readBody(req);
+        if (req.method === 'POST' && (action === 'subscription' || action === 'renew')) {
+          try { db.users[name].expires = computeExpiry(db.users[name], b); }
+          catch(e){ return json(res,400,{ok:false,message:e.message}); }
+          db.users[name].enabled = true; await save();
+          const sub = subscriptionInfo(db.users[name]);
+          return json(res,200,{ok:true,user:publicUser(db.users[name]),subscription:sub,
+            message: sub.permanent ? ('اشتراك '+name+' بقى دائم') : ('تم تجديد اشتراك '+name+'، باقي '+sub.remainingDays+' يوم')});
+        }
         if (req.method === 'POST' && action === 'toggle') {
           db.users[name].enabled = (typeof b.enabled === 'boolean') ? b.enabled : !db.users[name].enabled;
           if (!db.users[name].enabled) killSessions(name);
