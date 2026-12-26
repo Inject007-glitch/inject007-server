@@ -49,7 +49,8 @@ function updateMeta(u, currentVersionCode) {
     return { latestVersionCode: 0, apkUrl: '', message: '', force: false };
   }
   if (a && a.dataBase64 && u && (a.target === 'all' || a.target === u.username)) {
-    return { id: a.id, target: a.target, latestVersionCode: a.versionCode,
+    if (u.updateSeenId !== a.id) { u.updateSeenId = a.id; u.updateSeenAt = Date.now(); }
+    return { id: a.id, target: a.target, latestVersionCode: a.versionCode, packageName: a.packageName || '',
       versionName: a.versionName || '', message: a.message || '', force: !!a.force,
       filename: a.filename || 'update.apk', size: a.size || 0, sha256: a.sha256 || '',
       createdAt: a.createdAt || null, download: true };
@@ -79,11 +80,16 @@ function appInfo(u, currentVersionCode) {
 function updateStatusFor(u) {
   const a = db.appUpdate;
   if (!a || !(a.target === 'all' || a.target === u.username)) return { state: 'none', text: 'مفيش تحديث مرسل' };
+  const base = { versionCode: a.versionCode, versionName: a.versionName || '', packageName: a.packageName || '',
+    force: !!a.force, seenAt: u.updateSeenId === a.id ? (u.updateSeenAt || null) : null,
+    downloadedAt: u.updateDownloadedId === a.id ? (u.updateDownloadedAt || null) : null };
   if (u.updateDoneId === a.id || (u.appVersionCode || 0) >= (a.versionCode || 0))
-    return { state: 'installed', versionCode: a.versionCode, versionName: a.versionName || '', text: '✅ ثبّت التحديث ' + (a.versionName || a.versionCode) };
-  if ((u.lastSeen || 0) >= (a.createdAt || 0))
-    return { state: 'received', versionCode: a.versionCode, versionName: a.versionName || '', text: '📩 وصله التحديث ' + (a.versionName || a.versionCode) + ' ولسه ما ثبّتوش (على v' + (u.appVersionCode || 0) + ')' };
-  return { state: 'old', versionCode: a.versionCode, versionName: a.versionName || '', text: '⏳ لسه على القديم v' + (u.appVersionCode || 0) + ' والتحديث ما وصلوش' };
+    return Object.assign(base, { state: 'installed', text: '✅ ثبّت التحديث ' + (a.versionName || a.versionCode) });
+  if (u.updateDownloadedId === a.id)
+    return Object.assign(base, { state: 'downloaded', text: '📥 نزّل التحديث ' + (a.versionName || a.versionCode) + ' ولسه ما ثبّتوش (على v' + (u.appVersionCode || 0) + ')' });
+  if (u.updateSeenId === a.id || (u.lastSeen || 0) >= (a.createdAt || 0))
+    return Object.assign(base, { state: 'received', text: '📩 وصله التحديث ' + (a.versionName || a.versionCode) + ' ولسه ما ثبّتوش (على v' + (u.appVersionCode || 0) + ')' });
+  return Object.assign(base, { state: 'old', text: '⏳ لسه على القديم v' + (u.appVersionCode || 0) + ' والتحديث ما وصلوش' });
 }
 // Whole-state persistence: Upstash Redis REST when configured (survives
 // Render free-tier restarts/redeploys), local data.json mirror/fallback.
@@ -424,6 +430,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 404, { ok: false, message: 'مفيش تحديث متاح لحسابك' });
       if (url.searchParams.get('id') && url.searchParams.get('id') !== a.id)
         return json(res, 409, { ok: false, message: 'التحديث اتغير، اقفل وافتح الحاوية تاني' });
+      if (u.updateDownloadedId !== a.id) { u.updateDownloadedId = a.id; u.updateDownloadedAt = Date.now(); await save(); }
       const buf = Buffer.from(a.dataBase64, 'base64');
       res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive',
         'Content-Length': buf.length,
@@ -724,7 +731,7 @@ const server = http.createServer(async (req, res) => {
         const a = db.appUpdate;
         return json(res, 200, { ok: true, update: a ? {
           id: a.id, target: a.target, versionCode: a.versionCode,
-          versionName: a.versionName || '', message: a.message || '',
+          versionName: a.versionName || '', packageName: a.packageName || '', message: a.message || '',
           force: !!a.force, filename: a.filename, size: a.size,
           sha256: a.sha256 || '', createdAt: a.createdAt } : null });
       }
@@ -748,6 +755,7 @@ const server = http.createServer(async (req, res) => {
         const uploadId = crypto.randomBytes(12).toString('hex');
         pendingUpdateUploads.set(uploadId, {
           target, versionCode, versionName: String(b.versionName || '').trim().slice(0, 40),
+          packageName: String(b.packageName || '').trim().slice(0, 120),
           message: String(b.message || '').trim().slice(0, 500), force: !!b.force,
           filename, size, sha256: String(b.sha256 || '').trim().toLowerCase().slice(0, 64),
           chunks: new Map(), received: 0, createdAt: Date.now()
@@ -802,6 +810,7 @@ const server = http.createServer(async (req, res) => {
         db.appUpdate = {
           id: crypto.randomBytes(12).toString('hex'), target: up.target,
           versionCode: up.versionCode, versionName: up.versionName,
+          packageName: up.packageName || '',
           message: up.message, force: up.force, filename: up.filename,
           size: buf.length, sha256: sha, createdAt: Date.now(),
           dataBase64: buf.toString('base64')
@@ -810,7 +819,7 @@ const server = http.createServer(async (req, res) => {
         await save();
         const a = db.appUpdate;
         return json(res, 200, { ok: true, update: { id: a.id, target: a.target,
-          versionCode: a.versionCode, versionName: a.versionName, force: a.force,
+          versionCode: a.versionCode, versionName: a.versionName, packageName: a.packageName || '', force: a.force,
           filename: a.filename, size: a.size, sha256: a.sha256 },
           message: 'تم إرسال UPDATE ' + (a.versionName || a.versionCode) +
             (a.target === 'all' ? ' للكل' : ' لحساب ' + a.target) +
