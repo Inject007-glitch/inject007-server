@@ -27,6 +27,7 @@ function normalizeDb() {
   db.settings.welcome = db.settings.welcome || { id: 0, text: '' };
   db.appUpdate = db.appUpdate || null;
   db.rooms = db.rooms || {};
+  db.transfers = db.transfers || {};
 }
 normalizeDb();
 function userControl(u) {
@@ -229,6 +230,47 @@ function userStatus(u) {
   return { ok: true };
 }
 
+
+// ---- v26 file transfer via server (container to container, code based) ----
+// Generic files only. Sender uploads (auth: user session or admin token),
+// gets an 8-char code; receiver (also signed in) enters code, downloads
+// each file, then acks -> transfer deleted. Unclaimed transfers expire
+// after 30 minutes. Caps keep whole-state persistence sane.
+const TRANSFER_TTL = 30 * 60 * 1000;
+const TRANSFER_MAX_FILES = 10;
+const TRANSFER_MAX_TOTAL = 5 * 1024 * 1024;
+const transferHits = {};
+function transferRateLimited(ip) {
+  const now = Date.now();
+  transferHits[ip] = (transferHits[ip] || []).filter(t => now - t < 600000);
+  transferHits[ip].push(now);
+  return transferHits[ip].length > 30;
+}
+function cleanTransfers() {
+  const now = Date.now(); let changed = false;
+  for (const code of Object.keys(db.transfers || {})) {
+    if (!db.transfers[code] || db.transfers[code].expires < now) { delete db.transfers[code]; changed = true; }
+  }
+  return changed;
+}
+function transferAuth(req) {
+  const u = authUser(req);
+  if (u) return { who: 'user:' + u.username };
+  if (isAdminApi(req)) return { who: 'admin' };
+  return null;
+}
+function newTransferCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let tries = 0; tries < 50; tries++) {
+    let code = '';
+    const bytes = crypto.randomBytes(8);
+    for (let i = 0; i < 8; i++) code += alphabet[bytes[i] % alphabet.length];
+    if (!db.transfers[code]) return code;
+  }
+  return crypto.randomBytes(6).toString('hex').toUpperCase();
+}
+function normTransferCode(c) { return String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
 const CSS = `body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:16px}
 .card{background:#1d1d1d;border:1px solid #333;border-radius:14px;padding:16px;max-width:760px;margin:14px auto}
 h1{color:#e8b93c;font-size:22px} input,button{font-size:16px;padding:10px;border-radius:10px;border:1px solid #444;background:#222;color:#eee;margin:4px 0;width:100%;box-sizing:border-box}
@@ -388,6 +430,72 @@ const server = http.createServer(async (req, res) => {
         'Content-Disposition': 'attachment; filename="update.apk"',
         'X-Update-Id': a.id, 'X-Update-Sha256': a.sha256 || '' });
       return res.end(buf);
+    }
+
+
+    // ---- v26 transfer: send (init/files/complete) + receive by code ----
+    if (url.pathname.startsWith('/api/transfer')) {
+      const auth = transferAuth(req);
+      if (!auth) return json(res, 401, { ok: false, message: 'سجّل دخول الأول عشان تنقل ملفات' });
+      if (cleanTransfers()) await save();
+      if (url.pathname === '/api/transfer/init' && req.method === 'POST') {
+        const code = newTransferCode();
+        db.transfers[code] = { code, from: auth.who, files: [], total: 0,
+          created: Date.now(), expires: Date.now() + TRANSFER_TTL, ready: false };
+        await save();
+        return json(res, 200, { ok: true, code, expires: db.transfers[code].expires,
+          ttlMinutes: TRANSFER_TTL / 60000, maxFiles: TRANSFER_MAX_FILES, maxTotal: TRANSFER_MAX_TOTAL });
+      }
+      const tm = url.pathname.match(/^\/api\/transfer\/([A-Za-z0-9-]+)\/(files|complete|receive|done)$/);
+      const tdm = url.pathname.match(/^\/api\/transfer\/([A-Za-z0-9-]+)\/files\/(\d+)$/);
+      if (url.pathname === '/api/transfer/receive' && req.method === 'POST') {
+        if (transferRateLimited(ip)) return json(res, 429, { ok: false, message: 'محاولات كتير، استنى شوية' });
+        const b = await readBody(req);
+        const t = db.transfers[normTransferCode(b.code)];
+        if (!t || !t.ready) return json(res, 404, { ok: false, message: 'الكود غلط أو النقل انتهى أو لسه ما اكتملش' });
+        return json(res, 200, { ok: true, code: t.code, from: t.from, expires: t.expires,
+          total: t.total, files: t.files.map((f, i) => ({ index: i, name: f.name, size: f.size })) });
+      }
+      if (tdm && req.method === 'GET') {
+        const t = db.transfers[normTransferCode(tdm[1])];
+        if (!t || !t.ready) return json(res, 404, { ok: false, message: 'النقل مش موجود أو انتهى' });
+        const f = t.files[parseInt(tdm[2], 10)];
+        if (!f) return json(res, 404, { ok: false, message: 'الملف مش موجود في النقل ده' });
+        return json(res, 200, { ok: true, name: f.name, size: f.size, dataBase64: f.dataBase64 });
+      }
+      if (tm && req.method === 'POST') {
+        const t = db.transfers[normTransferCode(tm[1])];
+        if (!t) return json(res, 404, { ok: false, message: 'النقل مش موجود أو انتهى' });
+        const act = tm[2];
+        if (act === 'done') {
+          delete db.transfers[t.code]; await save();
+          return json(res, 200, { ok: true, message: 'اتمسح النقل من السيرفر' });
+        }
+        if (t.from !== auth.who) return json(res, 403, { ok: false, message: 'النقل ده بتاع حساب تاني' });
+        if (act === 'complete') {
+          if (!t.files.length) return json(res, 400, { ok: false, message: 'مفيش ملفات اترفعت لسه' });
+          t.ready = true; t.expires = Date.now() + TRANSFER_TTL; await save();
+          return json(res, 200, { ok: true, code: t.code, files: t.files.length,
+            total: t.total, expires: t.expires });
+        }
+        if (act === 'files') {
+          if (t.ready) return json(res, 409, { ok: false, message: 'النقل اكتمل خلاص' });
+          if (t.files.length >= TRANSFER_MAX_FILES)
+            return json(res, 413, { ok: false, message: 'أقصى عدد ملفات في النقل الواحد ' + TRANSFER_MAX_FILES });
+          const b = await readBody(req);
+          const filename = String(b.filename || b.name || '').split(/[\\/]/).pop().trim().slice(0, 200);
+          if (!filename) return json(res, 400, { ok: false, message: 'اسم الملف فاضي' });
+          let buf;
+          try { buf = Buffer.from(String(b.dataBase64 || ''), 'base64'); } catch (e) { buf = Buffer.alloc(0); }
+          if (!buf.length) return json(res, 400, { ok: false, message: 'الملف فاضي' });
+          if (t.total + buf.length > TRANSFER_MAX_TOTAL)
+            return json(res, 413, { ok: false, message: 'إجمالي النقل أكبر من 5 ميجا' });
+          t.files.push({ name: filename, size: buf.length, dataBase64: buf.toString('base64') });
+          t.total += buf.length; await save();
+          return json(res, 200, { ok: true, files: t.files.length, total: t.total });
+        }
+      }
+      return json(res, 404, { ok: false, message: 'طلب نقل غير معروف' });
     }
 
     if (url.pathname === '/api/copy-folders' && req.method === 'POST') {
