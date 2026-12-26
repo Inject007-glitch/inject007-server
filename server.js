@@ -24,6 +24,7 @@ function normalizeDb() {
   db.settings = db.settings || {};
   db.settings.maintenance = db.settings.maintenance || { on: false, message: 'التطبيق في وضع الصيانة، جرّب بعد شوية.' };
   db.settings.update = db.settings.update || { latestVersionCode: 0, apkUrl: '', message: '', force: false };
+  db.settings.welcome = db.settings.welcome || { id: 0, text: '' };
   db.appUpdate = db.appUpdate || null;
   db.rooms = db.rooms || {};
 }
@@ -56,14 +57,32 @@ function updateMeta(u, currentVersionCode) {
 }
 function appInfo(u, currentVersionCode) {
   const seen = (u && u.filesSeenAt) || 0;
+  const upd = updateMeta(u, currentVersionCode);
+  const ctl = userControl(u);
+  const newFiles = u ? (u.files || []).filter(f => (f.uploaded || 0) > seen) : [];
+  const notifications = [];
+  if (newFiles.length) notifications.push({ id: 'files-' + Math.max(...newFiles.map(f => f.uploaded || 0)), type: 'files', title: 'ملف جديد', text: 'فيه ' + newFiles.length + ' ملف جديد في سحابتك' });
+  if (ctl.message && ctl.message.text) notifications.push({ id: 'msg-' + (ctl.message.id || 0), type: 'message', title: 'رسالة من المسؤول', text: ctl.message.text });
+  if (upd && upd.latestVersionCode > 0) notifications.push({ id: 'upd-' + (upd.id || upd.latestVersionCode), type: 'update', title: 'تحديث جديد', text: upd.message || ('وصل تحديث ' + (upd.versionName || upd.latestVersionCode)) });
   return {
     maintenance: db.settings.maintenance,
-    update: updateMeta(u, currentVersionCode),
-    newFiles: u ? (u.files || []).filter(f => (f.uploaded || 0) > seen).length : 0,
-    control: userControl(u),
+    update: upd,
+    newFiles: newFiles.length,
+    notifications,
+    welcome: db.settings.welcome || { id: 0, text: '' },
+    control: ctl,
     subscription: u ? subscriptionInfo(u) : null,
     expires: u ? (u.expires || null) : null
   };
+}
+function updateStatusFor(u) {
+  const a = db.appUpdate;
+  if (!a || !(a.target === 'all' || a.target === u.username)) return { state: 'none', text: 'مفيش تحديث مرسل' };
+  if (u.updateDoneId === a.id || (u.appVersionCode || 0) >= (a.versionCode || 0))
+    return { state: 'installed', versionCode: a.versionCode, versionName: a.versionName || '', text: '✅ ثبّت التحديث ' + (a.versionName || a.versionCode) };
+  if ((u.lastSeen || 0) >= (a.createdAt || 0))
+    return { state: 'received', versionCode: a.versionCode, versionName: a.versionName || '', text: '📩 وصله التحديث ' + (a.versionName || a.versionCode) + ' ولسه ما ثبّتوش (على v' + (u.appVersionCode || 0) + ')' };
+  return { state: 'old', versionCode: a.versionCode, versionName: a.versionName || '', text: '⏳ لسه على القديم v' + (u.appVersionCode || 0) + ' والتحديث ما وصلوش' };
 }
 // Whole-state persistence: Upstash Redis REST when configured (survives
 // Render free-tier restarts/redeploys), local data.json mirror/fallback.
@@ -175,7 +194,7 @@ function computeExpiry(u,b){const mode=String((b&&b.mode)||'').toLowerCase();con
  if(days>0){if(days>3650)throw new Error('الأيام لحد 3650');const base=(b.extend&&u&&u.expires&&u.expires>now)?u.expires:now;return base+days*86400000;}
  if(mode==='permanent')return null;
  throw new Error('اختار دائم أو مدة بالأيام أو الشهور أو تاريخ مخصص');}
-function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:(u.boundDeviceId||(u.boundDeviceIds&&u.boundDeviceIds.length))?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null,id:String(u.boundDeviceId||(u.boundDeviceIds||[])[0]||'')}:null,subscription:subscriptionInfo(u),control:userControl(u),lastSeen:u.lastSeen||u.lastLogin||null,online:!!(u.lastSeen&&Date.now()-u.lastSeen<180000),copiesCount:Math.max(u.copiesCount||0,(u.copyFolders||[]).length),copyFolders:u.copyFolders||[],appVersionCode:u.appVersionCode||0,filesCount:(u.files||[]).length,updateInstalled:!!u.updateDoneId,syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
+function publicUser(u){return {username:u.username,enabled:!!u.enabled,expires:u.expires||null,created:u.created||null,lastLogin:u.lastLogin||null,device:u.device||'',boundDevice:(u.boundDeviceId||(u.boundDeviceIds&&u.boundDeviceIds.length))?{name:u.boundDeviceName||u.device||'',at:u.boundDeviceAt||null,id:String(u.boundDeviceId||(u.boundDeviceIds||[])[0]||'')}:null,subscription:subscriptionInfo(u),control:userControl(u),lastSeen:u.lastSeen||u.lastLogin||null,online:!!(u.lastSeen&&Date.now()-u.lastSeen<180000),copiesCount:Math.max(u.copiesCount||0,(u.copyFolders||[]).length),copyFolders:u.copyFolders||[],appVersionCode:u.appVersionCode||0,filesCount:(u.files||[]).length,updateInstalled:!!u.updateDoneId,updateStatus:updateStatusFor(u),syncUpdatedAt:(u.sync&&u.sync.updatedAt)||null};}
 function boundIds(u){const out=[];if(u&&u.boundDeviceId)out.push(String(u.boundDeviceId));if(u&&Array.isArray(u.boundDeviceIds))for(const x of u.boundDeviceIds)if(x&&!out.includes(String(x)))out.push(String(x));return out;}
 function presentedIds(body){const b=(body&&typeof body==='object')?body:{deviceId:body};const raw=[b.deviceId,b.legacyDeviceId].concat(Array.isArray(b.deviceAltIds)?b.deviceAltIds:[]);const out=[];for(const x of raw){const id=String(x||'').trim().slice(0,96);if(id&&!out.includes(id))out.push(id);}return out.slice(0,6);}
 function deviceCheck(u,body,deviceName){const ids=presentedIds(body);const id=ids[0]||'';if(!id)return{ok:false,message:'حدّث التطبيق عشان الحساب يرتبط بجهاز واحد'};const bound=boundIds(u);if(bound.length&&!ids.some(x=>bound.includes(x)))return{ok:false,message:'الحساب مرتبط بجهاز تاني'};const merged=[];for(const x of [id].concat(ids,bound))if(x&&!merged.includes(x))merged.push(x);u.boundDeviceId=id;u.boundDeviceIds=merged.slice(0,8);if(!bound.length||bound[0]!==id){u.boundDeviceName=String(deviceName||'').slice(0,120);u.boundDeviceAt=Date.now();}return{ok:true,id};}
@@ -573,6 +592,11 @@ const server = http.createServer(async (req, res) => {
             message: String(b.maintenance.message || '').slice(0, 300) ||
               'التطبيق في وضع الصيانة، جرّب بعد شوية.'
           };
+        }
+        if (b.welcome != null) {
+          const wt = String((b.welcome && b.welcome.text) || '').trim().slice(0, 500);
+          const prev = db.settings.welcome || { id: 0, text: '' };
+          db.settings.welcome = { id: wt && wt !== prev.text ? Date.now() : (prev.id || 0), text: wt };
         }
         if (b.update) {
           db.settings.update = {
